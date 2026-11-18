@@ -1,0 +1,12 @@
+# Never commit the SQLite index: it is machine-local and binary.
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# SQL dumps are generated on demand with `booktool.py dump`.
+*.sql
+
+__pycache__/
+*.pyc
+.DS_Store

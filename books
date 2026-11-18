@@ -1,0 +1,1262 @@
+#!/usr/bin/env python3
+"""books - index and mirror a local PDF/EPUB library on a reMarkable tablet.
+
+The database is built around five small tables:
+
+    settings          static configuration
+    books_local_ex    directory prefixes excluded from the library
+    books_local       files, keyed by (filepath, filename, filesuffix)
+    books_douban      successful Douban ratings, keyed by ISBN
+    books_isbn_miss   per-file ISBN/Douban state (no ISBN column)
+
+One run of `books`:
+
+    1. fzf lists every document directory; current choices are pre-marked,
+       Tab toggles, Enter confirms;
+    2. scans the kept directories and extracts ISBNs for new files;
+    3. incrementally fetches missing Douban ratings;
+    4. mirrors missing files to the tablet (folders via `rmpp-sh`);
+    5. prints one summary.
+
+The tablet is a mirror of `settings.library_root`, so `books_local.onrmpp` is
+a boolean: a file is either at the same relative path or it is missing.
+"""
+
+from __future__ import annotations
+
+import difflib
+import html
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import types
+import unicodedata
+import urllib.error
+import urllib.request
+import uuid
+import zipfile
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+CONFIG_FILENAME = "rmpp_books.toml"
+DEFAULT_HOST = "http://10.11.99.1"
+APP = "books"
+__version__ = "0.3.0"
+
+DOC_SUFFIXES = {".pdf", ".epub"}
+ISBN_LABEL = re.compile(r"ISBN(?:-1[03])?\s*[:：]?\s*([0-9Xx][0-9Xx\-\s]{8,22})", re.I)
+DOUBAN_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36")
+
+SETTINGS_DEFAULTS = {
+    "library_root": "",
+    "device_host": DEFAULT_HOST,
+    "rmpp_web": "rmpp-web",
+    "rmpp_sh": "rmpp-sh",
+    "douban_delay": "2.0",
+}
+INTERNAL_SETTINGS = {"_schema"}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS books_local_ex (
+    path TEXT PRIMARY KEY,
+    note TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS books_douban (
+    isbn   TEXT PRIMARY KEY,
+    rate   REAL,
+    rates  INTEGER,
+    name   TEXT,
+    author TEXT
+);
+
+CREATE TABLE IF NOT EXISTS books_isbn_miss (
+    filepath   TEXT NOT NULL DEFAULT '',
+    filename   TEXT NOT NULL,
+    filesuffix TEXT NOT NULL,
+    status     TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (filepath, filename, filesuffix)
+);
+
+CREATE INDEX IF NOT EXISTS idx_books_isbn_miss_status
+    ON books_isbn_miss(status);
+
+CREATE TABLE IF NOT EXISTS books_local (
+    filepath   TEXT NOT NULL DEFAULT '',
+    filename   TEXT NOT NULL,
+    filesuffix TEXT NOT NULL,
+    isbn       TEXT,
+    onrmpp     INTEGER NOT NULL DEFAULT 0 CHECK (onrmpp IN (0, 1)),
+    PRIMARY KEY (filepath, filename, filesuffix)
+);
+
+CREATE INDEX IF NOT EXISTS idx_books_local_isbn ON books_local(isbn);
+CREATE INDEX IF NOT EXISTS idx_books_local_onrmpp ON books_local(onrmpp);
+"""
+
+VIEWS = """
+DROP VIEW IF EXISTS v_books;
+DROP VIEW IF EXISTS v_books_missing;
+DROP VIEW IF EXISTS v_summary;
+
+CREATE VIEW v_books AS
+SELECT l.filepath       AS filepath,
+       l.filename       AS filename,
+       l.filesuffix     AS filesuffix,
+       l.isbn           AS isbn,
+       l.onrmpp         AS onrmpp,
+       d.rate           AS rate,
+       d.rates          AS rates,
+       d.name           AS douban_name,
+       d.author         AS douban_author,
+       m.status         AS douban_status
+FROM books_local l
+LEFT JOIN books_douban d ON d.isbn = l.isbn
+LEFT JOIN books_isbn_miss m
+       ON m.filepath = l.filepath
+      AND m.filename = l.filename
+      AND m.filesuffix = l.filesuffix
+ORDER BY l.filepath, l.filename, l.filesuffix;
+
+CREATE VIEW v_books_missing AS
+SELECT * FROM v_books WHERE onrmpp = 0;
+
+CREATE VIEW v_summary AS
+SELECT 'local files'        AS metric, COUNT(*) AS value FROM books_local
+UNION ALL SELECT 'on tablet',        COUNT(*) FROM books_local WHERE onrmpp = 1
+UNION ALL SELECT 'missing on tablet',COUNT(*) FROM books_local WHERE onrmpp = 0
+UNION ALL SELECT 'with ISBN',        COUNT(*) FROM books_local WHERE isbn IS NOT NULL
+UNION ALL SELECT 'without ISBN',     COUNT(*) FROM books_local WHERE isbn IS NULL
+UNION ALL SELECT 'Douban ratings',   COUNT(*) FROM books_douban
+UNION ALL SELECT 'Douban unresolved', COUNT(*) FROM books_isbn_miss
+     WHERE status != 'no_isbn';
+"""
+
+# ---------------------------------------------------------------------------
+# Paths and config (database path only; library_root lives in settings)
+# ---------------------------------------------------------------------------
+
+
+def default_data_dir() -> Path:
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        return Path(xdg).expanduser() / "rmpp_books"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "rmpp_books"
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")
+        return Path(base) / "rmpp_books"
+    return Path.home() / ".local" / "share" / "rmpp_books"
+
+
+def default_db_path() -> Path:
+    return default_data_dir() / "books.db"
+
+
+def config_candidates(explicit: str | None = None) -> list[Path]:
+    if explicit:
+        return [Path(explicit).expanduser()]
+    candidates: list[Path] = []
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    for path in (Path.cwd() / CONFIG_FILENAME,
+                 SCRIPT_DIR / CONFIG_FILENAME,
+                 config_home / "rmpp_books" / "config.toml"):
+        if path not in candidates:
+            candidates.append(path)
+    override = os.environ.get("BOOKS_CONFIG")
+    if override:
+        path = Path(override).expanduser()
+        if path not in candidates:
+            candidates.append(path)
+    return candidates
+
+
+def load_config(explicit: str | None = None) -> dict:
+    for path in config_candidates(explicit):
+        if not path.is_file():
+            continue
+        try:
+            import tomllib
+            with path.open("rb") as handle:
+                return tomllib.load(handle)
+        except (OSError, ValueError) as exc:
+            print(f"Error: cannot read config {path}: {exc}", file=sys.stderr)
+            raise SystemExit(1)
+    if explicit:
+        print(f"Error: config file not found: {Path(explicit).expanduser()}", file=sys.stderr)
+        raise SystemExit(1)
+    return {}
+
+
+def expand_path(value: str) -> Path:
+    return Path(os.path.expandvars(value)).expanduser().resolve()
+
+
+def resolve_db(args, config: dict) -> Path:
+    if getattr(args, "db", None):
+        return expand_path(args.db)
+    if os.environ.get("BOOKS_DB"):
+        return expand_path(os.environ["BOOKS_DB"])
+    if config.get("db_path"):
+        return expand_path(config["db_path"])
+    return default_db_path()
+
+
+def resolve_root(args, conn: sqlite3.Connection) -> Path:
+    for source, value in (
+        ("--root", getattr(args, "root", None)),
+        ("$BOOKS_ROOT", os.environ.get("BOOKS_ROOT")),
+        ("settings.library_root", get_setting(conn, "library_root")),
+    ):
+        if not value:
+            continue
+        path = expand_path(value)
+        if not path.is_dir():
+            print(f"Error: library root from {source} is not a directory: {path}",
+                  file=sys.stderr)
+            raise SystemExit(1)
+        return path
+    print("Error: no library_root configured.", file=sys.stderr)
+    print("  books settings library_root ~/Books", file=sys.stderr)
+    raise SystemExit(1)
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+
+def normalize_text(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value).lower()
+    value = value.replace("&", " and ")
+    value = re.sub(r"[^\w+]+", " ", value, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def iso_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+# ---------------------------------------------------------------------------
+# Database and settings
+# ---------------------------------------------------------------------------
+
+
+def rename_legacy_miss_table(conn: sqlite3.Connection) -> None:
+    """Rename the previous books_douban_miss table before the schema runs."""
+    names = {
+        row["name"] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    if "books_douban_miss" in names and "books_isbn_miss" not in names:
+        conn.execute("ALTER TABLE books_douban_miss RENAME TO books_isbn_miss")
+    conn.execute("DROP INDEX IF EXISTS idx_books_douban_miss_status")
+
+
+def migrate_isbn_miss_table(conn: sqlite3.Connection) -> None:
+    """Bring the ISBN-miss table to the path-keyed form.
+
+    Older versions keyed misses by ISBN, so several files without an ISBN
+    could not be represented.  The path is the same identity as books_local;
+    the status column alone distinguishes ``no_isbn`` from a failed Douban
+    lookup.
+    """
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(books_isbn_miss)")}
+    if not columns:
+        return
+    if "filepath" in columns and "isbn" not in columns:
+        conn.execute("DROP INDEX IF EXISTS idx_books_douban_miss_status")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_books_isbn_miss_status "
+            "ON books_isbn_miss(status)"
+        )
+        return
+    if "isbn" not in columns:
+        return
+
+    old = {
+        row["isbn"]: (row["status"], row["updated_at"])
+        for row in conn.execute("SELECT isbn, status, updated_at FROM books_isbn_miss")
+    }
+    conn.execute("DROP TABLE books_isbn_miss")
+    conn.execute(
+        """CREATE TABLE books_isbn_miss (
+               filepath   TEXT NOT NULL DEFAULT '',
+               filename   TEXT NOT NULL,
+               filesuffix TEXT NOT NULL,
+               status     TEXT NOT NULL,
+               updated_at TEXT NOT NULL,
+               PRIMARY KEY (filepath, filename, filesuffix)
+           )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_books_isbn_miss_status "
+        "ON books_isbn_miss(status)"
+    )
+    known = {row["isbn"] for row in conn.execute("SELECT isbn FROM books_douban")}
+    now = iso_now()
+    for row in conn.execute(
+        "SELECT filepath, filename, filesuffix, isbn FROM books_local"
+    ).fetchall():
+        isbn = row["isbn"]
+        if isbn is None:
+            status, stamp = "no_isbn", now
+        elif isbn in known:
+            continue
+        elif isbn in old:
+            status, stamp = old[isbn]
+        else:
+            status, stamp = "pending", now
+        conn.execute(
+            """INSERT INTO books_isbn_miss
+                   (filepath, filename, filesuffix, status, updated_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (row["filepath"], row["filename"], row["filesuffix"], status, stamp),
+        )
+    conn.commit()
+
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = DELETE")
+    rename_legacy_miss_table(conn)
+    conn.executescript(SCHEMA)
+    migrate_isbn_miss_table(conn)
+    conn.executescript(VIEWS)
+    ensure_settings(conn)
+    seed_exclusions(conn)
+    conn.commit()
+    return conn
+
+
+def ensure_settings(conn: sqlite3.Connection) -> None:
+    conn.executemany(
+        "INSERT INTO settings(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO NOTHING",
+        list(SETTINGS_DEFAULTS.items()),
+    )
+
+
+def seed_exclusions(conn: sqlite3.Connection) -> None:
+    """One-time seed; the value lives in the table, never in scan code."""
+    if get_setting(conn, "_schema") == "2":
+        return
+    conn.execute(
+        "INSERT OR IGNORE INTO books_local_ex(path, note) VALUES(?, ?)",
+        ("_lecture_notes_pdf", "seeded: course notes are not part of the book library"),
+    )
+    set_setting(conn, "_schema", "2")
+    conn.commit()
+
+
+def get_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return default if default != "" else SETTINGS_DEFAULTS.get(key, "")
+    return str(row["value"])
+
+
+def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO settings(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+# ---------------------------------------------------------------------------
+# ISBN
+# ---------------------------------------------------------------------------
+
+
+def normalize_isbn(value: str) -> str:
+    return re.sub(r"[^0-9Xx]", "", value or "").upper()
+
+
+def isbn_valid(value: str) -> bool:
+    s = normalize_isbn(value)
+    if len(s) == 10:
+        if not s[:9].isdigit() or (s[9] not in "0123456789X"):
+            return False
+        total = sum((10 - i) * int(c) for i, c in enumerate(s[:9]))
+        total += 10 if s[9] == "X" else int(s[9])
+        return total % 11 == 0
+    if len(s) == 13:
+        if not s.isdigit():
+            return False
+        return sum((1 if i % 2 == 0 else 3) * int(c) for i, c in enumerate(s)) % 10 == 0
+    return False
+
+
+def isbn13(value: str) -> str | None:
+    s = normalize_isbn(value)
+    if len(s) == 13 and isbn_valid(s):
+        return s
+    if len(s) == 10 and isbn_valid(s):
+        core = "978" + s[:9]
+        check = (10 - sum((1 if i % 2 == 0 else 3) * int(c)
+                          for i, c in enumerate(core)) % 10) % 10
+        return core + str(check)
+    return None
+
+
+def isbn_from_text(text: str) -> str | None:
+    found: list[str] = []
+    for match in ISBN_LABEL.finditer(text):
+        candidate = isbn13(match.group(1))
+        if candidate:
+            found.append(candidate)
+    if not found:
+        return None
+    return next((value for value in found if value.startswith("978") or value.startswith("979")),
+                found[0])
+
+
+def isbn_from_epub(path: Path) -> str | None:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = archive.namelist()
+            opfs = [name for name in names if name.lower().endswith(".opf")]
+            for name in opfs:
+                text = archive.read(name).decode("utf-8", "ignore")
+                for match in re.finditer(
+                    r"<dc:identifier[^>]*>(.*?)</dc:identifier>", text, re.S | re.I
+                ):
+                    raw = re.sub(r"<[^>]+>", "", match.group(1))
+                    candidate = isbn13(raw)
+                    if candidate:
+                        return candidate
+            pages = 0
+            for name in names:
+                if not name.lower().endswith((".xhtml", ".html", ".htm")):
+                    continue
+                pages += 1
+                if pages > 30:
+                    break
+                candidate = isbn_from_text(archive.read(name).decode("utf-8", "ignore"))
+                if candidate:
+                    return candidate
+    except (OSError, zipfile.BadZipFile):
+        return None
+    return None
+
+
+def isbn_from_pdf(path: Path) -> str | None:
+    binary = shutil.which("pdftotext")
+    if binary is None:
+        print("Warning: pdftotext not found; PDF ISBN extraction is disabled.",
+              file=sys.stderr)
+        return None
+    try:
+        proc = subprocess.run(
+            [binary, "-layout", "-f", "1", "-l", "15", str(path), "-"],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return isbn_from_text(proc.stdout or "")
+
+
+def extract_isbn(path: Path) -> str | None:
+    suffix = path.suffix.lower()
+    if suffix == ".epub":
+        return isbn_from_epub(path)
+    if suffix == ".pdf":
+        return isbn_from_pdf(path)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Exclusions and scanning
+# ---------------------------------------------------------------------------
+
+
+def excluded_dirs(conn: sqlite3.Connection) -> list[str]:
+    return [row["path"].strip("/") for row in
+            conn.execute("SELECT path FROM books_local_ex ORDER BY path")]
+
+
+def is_excluded(rel_dir: str, exclusions: list[str]) -> bool:
+    rel_dir = rel_dir.strip("/")
+    for prefix in exclusions:
+        if rel_dir == prefix or rel_dir.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def discover(root: Path, exclusions: list[str]) -> list[tuple[Path, str, str, str]]:
+    """Return (absolute path, filepath, filename, suffix) for included files."""
+    found: list[tuple[Path, str, str, str]] = []
+    for current, dirs, files in os.walk(root):
+        rel_dir = Path(current).relative_to(root).as_posix()
+        rel_dir = "" if rel_dir == "." else rel_dir
+        dirs[:] = sorted(
+            name for name in dirs
+            if not name.startswith(".")
+            and not is_excluded(f"{rel_dir}/{name}".strip("/"), exclusions)
+        )
+        for name in sorted(files):
+            path = Path(current) / name
+            suffix = path.suffix.lower()
+            if suffix not in DOC_SUFFIXES:
+                continue
+            found.append((path, rel_dir, path.stem, suffix.lstrip(".")))
+    return found
+
+
+def all_document_dirs(root: Path) -> dict[str, int]:
+    """Every directory that contains PDF/EPUB files, with a file count."""
+    counts: dict[str, int] = {}
+    for current, dirs, files in os.walk(root):
+        rel_dir = Path(current).relative_to(root).as_posix()
+        rel_dir = "" if rel_dir == "." else rel_dir
+        dirs[:] = sorted(name for name in dirs if not name.startswith("."))
+        count = sum(1 for name in files if Path(name).suffix.lower() in DOC_SUFFIXES)
+        if count:
+            counts[rel_dir] = count
+    return counts
+
+
+def scan_local(conn: sqlite3.Connection, root: Path, *, refresh_isbn: bool = False,
+               dry_run: bool = False) -> None:
+    exclusions = excluded_dirs(conn)
+    files = discover(root, exclusions)
+    seen: set[tuple[str, str, str]] = set()
+    reset: set[tuple[str, str, str]] = set()
+    added = updated = 0
+    for path, filepath, filename, suffix in files:
+        key = (filepath, filename, suffix)
+        seen.add(key)
+        row = conn.execute(
+            """SELECT isbn FROM books_local
+                WHERE filepath = ? AND filename = ? AND filesuffix = ?""",
+            key,
+        ).fetchone()
+        if row is None:
+            isbn = extract_isbn(path)
+            conn.execute(
+                """INSERT INTO books_local
+                       (filepath, filename, filesuffix, isbn, onrmpp)
+                   VALUES (?, ?, ?, ?, 0)""",
+                (*key, isbn),
+            )
+            added += 1
+        elif refresh_isbn:
+            isbn = extract_isbn(path)
+            if isbn != row["isbn"]:
+                conn.execute(
+                    """UPDATE books_local SET isbn = ?
+                        WHERE filepath = ? AND filename = ? AND filesuffix = ?""",
+                    (isbn, *key),
+                )
+                reset.add(key)
+                updated += 1
+    removed = 0
+    for row in conn.execute(
+        "SELECT filepath, filename, filesuffix FROM books_local"
+    ).fetchall():
+        key = (row["filepath"], row["filename"], row["filesuffix"])
+        if key not in seen:
+            conn.execute(
+                """DELETE FROM books_local
+                    WHERE filepath = ? AND filename = ? AND filesuffix = ?""",
+                key,
+            )
+            removed += 1
+    sync_miss(conn, reset)
+    if dry_run:
+        conn.rollback()
+    else:
+        conn.commit()
+
+
+def sync_miss(conn: sqlite3.Connection, reset: set[tuple[str, str, str]] | None = None) -> None:
+    """Keep books_isbn_miss in step with books_local and books_douban."""
+    reset = reset or set()
+    known = {row["isbn"] for row in conn.execute("SELECT isbn FROM books_douban")}
+    now = iso_now()
+    seen: set[tuple[str, str, str]] = set()
+    for row in conn.execute(
+        "SELECT filepath, filename, filesuffix, isbn FROM books_local"
+    ).fetchall():
+        key = (row["filepath"], row["filename"], row["filesuffix"])
+        seen.add(key)
+        isbn = row["isbn"]
+        if isbn is None:
+            status = "no_isbn"
+        elif isbn in known:
+            conn.execute(
+                """DELETE FROM books_isbn_miss
+                    WHERE filepath = ? AND filename = ? AND filesuffix = ?""",
+                key,
+            )
+            continue
+        else:
+            existing = conn.execute(
+                """SELECT status FROM books_isbn_miss
+                    WHERE filepath = ? AND filename = ? AND filesuffix = ?""",
+                key,
+            ).fetchone()
+            if key in reset or existing is None or existing["status"] in ("no_isbn",):
+                status = "pending"
+            else:
+                status = existing["status"]
+        conn.execute(
+            """INSERT INTO books_isbn_miss
+                   (filepath, filename, filesuffix, status, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(filepath, filename, filesuffix) DO UPDATE SET
+                   status = excluded.status, updated_at = excluded.updated_at""",
+            (*key, status, now),
+        )
+    for row in conn.execute(
+        "SELECT filepath, filename, filesuffix FROM books_isbn_miss"
+    ).fetchall():
+        key = (row["filepath"], row["filename"], row["filesuffix"])
+        if key not in seen:
+            conn.execute(
+                """DELETE FROM books_isbn_miss
+                    WHERE filepath = ? AND filename = ? AND filesuffix = ?""",
+                key,
+            )
+
+
+# ---------------------------------------------------------------------------
+# rmpp-web / rmpp-sh
+# ---------------------------------------------------------------------------
+
+
+def rmpp_web_binary(conn: sqlite3.Connection) -> str:
+    configured = os.environ.get("RMPP_WEB") or get_setting(conn, "rmpp_web") or "rmpp-web"
+    if os.sep in configured:
+        path = Path(configured).expanduser()
+        if not path.is_file():
+            print(f"Error: rmpp-web not found at {path}", file=sys.stderr)
+            raise SystemExit(1)
+        return str(path)
+    found = shutil.which(configured)
+    if not found:
+        print(f"Error: {configured!r} is not on PATH.", file=sys.stderr)
+        print("  cargo install --path /path/to/rmpp-toolkit/crates/rmpp-web",
+              file=sys.stderr)
+        raise SystemExit(1)
+    return found
+
+
+def rmpp_sh_binary(conn: sqlite3.Connection) -> str:
+    configured = os.environ.get("RMPP_SH") or get_setting(conn, "rmpp_sh") or "rmpp-sh"
+    if os.sep in configured:
+        path = Path(configured).expanduser()
+        if not path.is_file():
+            print(f"Error: rmpp-sh not found at {path}", file=sys.stderr)
+            raise SystemExit(1)
+        return str(path)
+    found = shutil.which(configured)
+    if not found:
+        print(f"Error: {configured!r} is not on PATH; it creates tablet folders.",
+              file=sys.stderr)
+        print("  cargo install --path /path/to/rmpp-toolkit/crates/rmpp-sh",
+              file=sys.stderr)
+        raise SystemExit(1)
+    return found
+
+
+def rmpp_web_host(args, conn: sqlite3.Connection) -> str:
+    return getattr(args, "host", None) or get_setting(conn, "device_host") or DEFAULT_HOST
+
+
+def rmpp_web_list(conn: sqlite3.Connection, host: str) -> list[dict] | None:
+    binary = rmpp_web_binary(conn)
+    try:
+        proc = subprocess.run(
+            [binary, "--host", host, "list", "--recursive", "--json"],
+            capture_output=True, text=True,
+        )
+    except OSError as exc:
+        print(f"Error: cannot run rmpp-web: {exc}", file=sys.stderr)
+        return None
+    if proc.returncode != 0:
+        print((proc.stderr or proc.stdout).strip(), file=sys.stderr)
+        return None
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        print(f"Error: invalid JSON from rmpp-web: {exc}", file=sys.stderr)
+        return None
+    return [item for item in payload if isinstance(item, dict)]
+
+
+def rmpp_web_upload(conn: sqlite3.Connection, host: str, path: Path,
+                    folder: str | None) -> str | None:
+    binary = rmpp_web_binary(conn)
+    command = [binary, "--host", host, "upload"]
+    if folder:
+        command += ["--folder", folder]
+    command.append(str(path))
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True)
+    except OSError as exc:
+        print(f"  ! {path.name}: {exc}", file=sys.stderr)
+        return None
+    if proc.returncode != 0:
+        print((proc.stderr or proc.stdout).strip(), file=sys.stderr)
+        return None
+    match = re.search(r"->\s*([0-9a-fA-F-]{36})", proc.stdout)
+    return match.group(1) if match else ""
+
+
+def folder_map(documents: list[dict]) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for item in documents:
+        if item.get("Type") != "CollectionType":
+            continue
+        path = (item.get("Path") or "").strip("/")
+        device_id = item.get("ID") or ""
+        if path and device_id:
+            found[path] = device_id
+    return found
+
+
+def run_device_script(conn: sqlite3.Connection, script: str, remote: str) -> None:
+    binary = rmpp_sh_binary(conn)
+    handle = tempfile.NamedTemporaryFile(
+        "w", prefix="books-", suffix=".sh", delete=False, encoding="utf-8"
+    )
+    try:
+        handle.write(script)
+        handle.close()
+        push = subprocess.run(
+            [binary, "--push", handle.name, remote],
+            capture_output=True, text=True,
+        )
+        if push.returncode != 0:
+            print(f"Error: rmpp-sh --push failed: "
+                  f"{(push.stderr or push.stdout).strip()}", file=sys.stderr)
+            raise SystemExit(1)
+    finally:
+        try:
+            os.unlink(handle.name)
+        except OSError:
+            pass
+    command = ("systemctl stop xochitl; sleep 1; "
+               f"sh {remote}; systemctl start xochitl; sleep 3; systemctl is-active xochitl")
+    run = subprocess.run([binary, "--sh", command], capture_output=True, text=True)
+    if run.returncode != 0:
+        print(f"Error: tablet operation failed: "
+              f"{(run.stderr or run.stdout).strip()}", file=sys.stderr)
+        raise SystemExit(1)
+
+
+def create_folders(conn: sqlite3.Connection, entries: list[tuple[str, str, str, str]]) -> None:
+    stamp = str(int(time.time() * 1000))
+    lines = ["#!/bin/sh", "set -e",
+             "cd /home/root/.local/share/remarkable/xochitl"]
+    for _path, device_id, parent_id, name in entries:
+        metadata = {
+            "createdTime": stamp, "lastModified": stamp, "lastOpened": "0",
+            "lastOpenedPage": 0, "new": False, "parent": parent_id,
+            "pinned": False, "source": "", "type": "CollectionType",
+            "visibleName": name,
+        }
+        lines += [
+            f"cat > {device_id}.metadata <<'EOF'",
+            json.dumps(metadata, ensure_ascii=False, indent=4),
+            "EOF",
+            f"printf '{{}}' > {device_id}.content",
+            f"printf '{{\\n    \"contentFormatVersion\": 2\\n}}\\n' > {device_id}.local",
+        ]
+    run_device_script(conn, "\n".join(lines) + "\n", "/tmp/books-folders.sh")
+
+
+def ensure_folders(conn: sqlite3.Connection, host: str, documents: list[dict],
+                   wanted: set[str], dry_run: bool = False) -> dict[str, str]:
+    existing = folder_map(documents)
+    missing: set[str] = set()
+    for path in wanted:
+        parts = [part for part in path.split("/") if part]
+        for depth in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:depth])
+            if prefix not in existing:
+                missing.add(prefix)
+    if not missing:
+        return existing
+    order = sorted(missing, key=lambda value: (value.count("/"), value))
+    if dry_run:
+        print("would create folder(s): " + ", ".join(order))
+        return existing
+    created: dict[str, str] = {}
+    entries: list[tuple[str, str, str, str]] = []
+    for path in order:
+        parent = path.rsplit("/", 1)[0] if "/" in path else ""
+        parent_id = existing.get(parent) or created.get(parent)
+        if parent and not parent_id:
+            print(f"Error: missing parent folder {parent!r}", file=sys.stderr)
+            raise SystemExit(1)
+        device_id = str(uuid.uuid4())
+        created[path] = device_id
+        entries.append((path, device_id, parent_id or "", path.rsplit("/", 1)[-1]))
+    print("creating folder(s): " + ", ".join(order))
+    create_folders(conn, entries)
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        refreshed = rmpp_web_list(conn, host)
+        if refreshed is not None:
+            merged = {**existing, **folder_map(refreshed), **created}
+            if all(path in merged for path in order):
+                return merged
+        time.sleep(1)
+    return {**existing, **created}
+
+
+def device_name(item: dict) -> str:
+    return (item.get("VisibleName") or item.get("VissibleName") or "").strip()
+
+
+def fuzzy_score(local: str, tablet: str) -> float:
+    if local == tablet:
+        return 1.0
+    shorter, longer = sorted((local, tablet), key=len)
+    if not shorter or len(shorter) < 2:
+        return 0.0
+    cjk = any("\u4e00" <= char <= "\u9fff" for char in shorter)
+    if shorter in longer:
+        return 0.90 if len(shorter) >= (2 if cjk else 4) else 0.0
+    prefix = os.path.commonprefix([local, tablet])
+    if len(prefix) >= (3 if cjk else 6):
+        return 0.82 + 0.10 * len(prefix) / len(longer)
+    matcher = difflib.SequenceMatcher(None, local, tablet)
+    common = matcher.find_longest_match(0, len(local), 0, len(tablet))
+    text = local[common.a:common.a + common.size]
+    significant = sum(char.isalnum() for char in text)
+    if (common.size >= (4 if cjk else 6)
+            and significant >= (2 if cjk else 6)
+            and common.size >= 0.30 * len(shorter)):
+        return 0.84 + 0.10 * common.size / len(longer)
+    return 0.0
+
+
+def compute_onrmpp(conn: sqlite3.Connection, documents: list[dict],
+                   exclusions: list[str], dry_run: bool = False) -> None:
+    conn.execute("UPDATE books_local SET onrmpp = 0")
+    used: set[str] = set()
+    docs_by_path: dict[str, list[dict]] = {}
+    for item in documents:
+        if item.get("Type") == "CollectionType":
+            continue
+        docs_by_path.setdefault((item.get("Path") or "").strip("/"), []).append(item)
+
+    for row in conn.execute(
+        "SELECT filepath, filename, filesuffix FROM books_local"
+    ).fetchall():
+        candidates = [
+            item for item in docs_by_path.get(row["filepath"], [])
+            if (item.get("fileType") or "").lower() == row["filesuffix"]
+        ]
+        target = normalize_text(row["filename"])
+        best = None
+        best_score = 0.0
+        for item in candidates:
+            if item.get("ID") in used:
+                continue
+            score = fuzzy_score(target, normalize_text(device_name(item)))
+            if score > best_score:
+                best, best_score = item, score
+        if best is not None and best_score >= 0.78:
+            used.add(best.get("ID"))
+            conn.execute(
+                """UPDATE books_local SET onrmpp = 1
+                    WHERE filepath = ? AND filename = ? AND filesuffix = ?""",
+                (row["filepath"], row["filename"], row["filesuffix"]),
+            )
+    if dry_run:
+        conn.rollback()
+    else:
+        conn.commit()
+
+    extras = []
+    for item in documents:
+        if item.get("Type") == "CollectionType" or item.get("ID") in used:
+            continue
+        path = (item.get("Path") or "").strip("/")
+        if is_excluded(path, exclusions):
+            continue
+        extras.append(item)
+    return len(extras)
+
+
+# ---------------------------------------------------------------------------
+# Douban
+# ---------------------------------------------------------------------------
+
+
+def douban_lookup(isbn: str) -> dict:
+    url = f"https://book.douban.com/isbn/{isbn}/"
+    request = urllib.request.Request(url, headers={"User-Agent": DOUBAN_UA})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            final = response.geturl()
+            status = response.status
+            body = response.read().decode("utf-8", "ignore")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return {"status": "not_found"}
+        if exc.code in (403, 429):
+            return {"status": "blocked"}
+        return {"status": f"http_{exc.code}"}
+    except (urllib.error.URLError, OSError) as exc:
+        return {"status": "error", "message": str(exc)}
+
+    if "sec.douban.com" in final:
+        return {"status": "blocked"}
+    if status != 200:
+        return {"status": f"http_{status}"}
+
+    def first(pattern: str) -> str | None:
+        match = re.search(pattern, body, re.S | re.I)
+        return match.group(1).strip() if match else None
+
+    name = first(r'property="v:itemreviewed">\s*([^<]+)')
+    if not name:
+        return {"status": "not_found"}
+    rate = first(r'property="v:average">\s*([0-9.]+)')
+    votes = first(r'property="v:votes">\s*([0-9]+)')
+    author = first(r'<meta property="book:author" content="([^"]+)"')
+    if not author:
+        author = first(r'<span class="pl">\s*作者\s*</span>\s*([^<]+)')
+    return {
+        "status": "ok",
+        "rate": float(rate) if rate else None,
+        "rates": int(votes) if votes else None,
+        "name": html.unescape(name),
+        "author": html.unescape(author) if author else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# One-command flow
+# ---------------------------------------------------------------------------
+
+USAGE = """\
+books — scan the library, rate it, mirror it
+
+Usage:
+  books                run the whole flow
+  books --db-path      print the resolved SQLite path and exit
+  books --help
+  books --version
+
+One run:
+  1. fzf lists every directory; Tab toggles, Enter confirms.
+     The current selection is pre-marked; unselected directories are excluded.
+  2. scan books_local and extract ISBNs for new files
+  3. incrementally fetch missing Douban ratings
+  4. mirror missing files to the tablet (rmpp-web, folders via rmpp-sh)
+  5. print a summary
+
+Configuration:
+  library_root   interactive prompt on first run, then settings.library_root
+  database       $BOOKS_DB, rmpp_books.toml db_path, or the default
+  device_host    settings.device_host
+  rmpp_web       settings.rmpp_web / $RMPP_WEB
+  rmpp_sh        settings.rmpp_sh / $RMPP_SH
+"""
+
+
+def ensure_root(conn: sqlite3.Connection) -> Path:
+    for source, value in (
+        ("$BOOKS_ROOT", os.environ.get("BOOKS_ROOT")),
+        ("settings.library_root", get_setting(conn, "library_root")),
+    ):
+        if not value:
+            continue
+        path = expand_path(value)
+        if not path.is_dir():
+            print(f"Error: library root from {source} is not a directory: {path}",
+                  file=sys.stderr)
+            raise SystemExit(1)
+        return path
+    if not sys.stdin.isatty():
+        print("Error: no library_root configured (set $BOOKS_ROOT or settings.library_root).",
+              file=sys.stderr)
+        raise SystemExit(1)
+    while True:
+        answer = input("Library root (PDF/EPUB directories): ").strip()
+        if not answer:
+            raise SystemExit(1)
+        path = Path(os.path.expandvars(answer)).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        path = Path(os.path.normpath(path))
+        if path.is_dir():
+            set_setting(conn, "library_root", str(path))
+            conn.commit()
+            return path
+        print(f"Not a directory: {path}", file=sys.stderr)
+
+
+def choose_dirs(conn: sqlite3.Connection, root: Path) -> bool:
+    """fzf directory picker; selected directories are the ones to keep."""
+    counts = all_document_dirs(root)
+    if not counts:
+        print("No PDF/EPUB directories found.")
+        return False
+    paths = sorted(counts)
+    exclusions = excluded_dirs(conn)
+    kept = {path for path in paths if not is_excluded(path, exclusions)}
+    lines = [f"{path or '.'}\t{counts[path]}" for path in paths]
+
+    command = [
+        "fzf", "--multi", "--sync", "--no-sort", "--reverse", "--height=80%",
+        "--delimiter=\t", "--with-nth=1..",
+        "--header=Tab: include/exclude | Enter: confirm and continue",
+        "--prompt=dirs> ",
+    ]
+    actions = [f"pos({index})+toggle" for index, path in enumerate(paths, 1)
+               if path in kept]
+    if actions:
+        command.append("--bind=load:" + "+".join(actions))
+    try:
+        proc = subprocess.run(command, input="\n".join(lines) + "\n",
+                              text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE)
+    except FileNotFoundError:
+        print("Error: fzf is required.", file=sys.stderr)
+        return False
+    if proc.returncode == 2 and "unknown" in (proc.stderr or "").lower():
+        # Very old fzf: drop the pre-selection binding rather than failing.
+        command = [part for part in command if not part.startswith("--bind=")]
+        proc = subprocess.run(command, input="\n".join(lines) + "\n",
+                              text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        print("Directory selection cancelled.")
+        return False
+
+    selected: set[str] = set()
+    for line in proc.stdout.splitlines():
+        path = line.split("\t", 1)[0]
+        selected.add("" if path == "." else path)
+    if not selected:
+        print("No directories selected; nothing changed.")
+        return False
+
+    def covered(path: str) -> bool:
+        return any(path == key or path.startswith(key + "/") for key in selected)
+
+    excluded = [path for path in paths if not covered(path)]
+    conn.execute("DELETE FROM books_local_ex")
+    conn.executemany(
+        "INSERT INTO books_local_ex(path, note) VALUES(?, ?)",
+        [(path, "chosen by books") for path in excluded],
+    )
+    conn.commit()
+    print(f"directories: {len(selected)} kept, {len(excluded)} excluded")
+    return True
+
+
+def missing_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute(
+        """SELECT filepath, filename, filesuffix, isbn
+             FROM books_local WHERE onrmpp = 0
+            ORDER BY filepath, filename, filesuffix"""
+    ).fetchall()
+
+
+def rel_path(row: sqlite3.Row) -> str:
+    name = f"{row['filename']}.{row['filesuffix']}"
+    return f"{row['filepath']}/{name}" if row["filepath"] else name
+
+
+def fetch_douban(conn: sqlite3.Connection) -> tuple[int, int]:
+    """Incrementally fetch ratings for ISBNs without a cached result."""
+    by_isbn: dict[str, list[tuple[str, str, str]]] = {}
+    for row in conn.execute(
+        """SELECT filepath, filename, filesuffix, isbn FROM books_local
+            WHERE isbn IS NOT NULL ORDER BY isbn, filepath, filename, filesuffix"""
+    ):
+        by_isbn.setdefault(row["isbn"], []).append(
+            (row["filepath"], row["filename"], row["filesuffix"])
+        )
+    known = {row["isbn"] for row in conn.execute("SELECT isbn FROM books_douban")}
+    miss_status = {
+        (row["filepath"], row["filename"], row["filesuffix"]): row["status"]
+        for row in conn.execute(
+            "SELECT filepath, filename, filesuffix, status FROM books_isbn_miss"
+        )
+    }
+    candidates: list[tuple[str, list[tuple[str, str, str]]]] = []
+    for isbn, keys in by_isbn.items():
+        if isbn in known:
+            continue
+        statuses = [miss_status.get(key) for key in keys]
+        if all(status in ("not_found", "blocked") for status in statuses):
+            continue
+        candidates.append((isbn, keys))
+    if not candidates:
+        return 0, 0
+
+    try:
+        delay = max(0.0, float(get_setting(conn, "douban_delay") or "2.0"))
+    except ValueError:
+        delay = 2.0
+    print(f"douban: fetching {len(candidates)} ISBN(s) …", flush=True)
+    ok = miss = 0
+    for index, (isbn, keys) in enumerate(candidates):
+        if index and delay:
+            time.sleep(delay)
+        result = douban_lookup(isbn)
+        status = result.get("status")
+        if status == "ok":
+            conn.execute(
+                """INSERT INTO books_douban(isbn, rate, rates, name, author)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(isbn) DO UPDATE SET
+                       rate = excluded.rate, rates = excluded.rates,
+                       name = excluded.name, author = excluded.author""",
+                (isbn, result.get("rate"), result.get("rates"),
+                 result.get("name"), result.get("author")),
+            )
+            for filepath, filename, filesuffix in keys:
+                conn.execute(
+                    """DELETE FROM books_isbn_miss
+                        WHERE filepath = ? AND filename = ? AND filesuffix = ?""",
+                    (filepath, filename, filesuffix),
+                )
+            conn.commit()
+            ok += 1
+        else:
+            now = iso_now()
+            for filepath, filename, filesuffix in keys:
+                conn.execute(
+                    """INSERT INTO books_isbn_miss
+                           (filepath, filename, filesuffix, status, updated_at)
+                       VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(filepath, filename, filesuffix) DO UPDATE SET
+                           status = excluded.status, updated_at = excluded.updated_at""",
+                    (filepath, filename, filesuffix, status, now),
+                )
+            conn.execute("DELETE FROM books_douban WHERE isbn = ?", (isbn,))
+            conn.commit()
+            miss += 1
+        if status == "blocked":
+            print("douban: blocked or rate-limited; stopping.", file=sys.stderr)
+            break
+    return ok, miss
+
+
+def upload_missing(conn: sqlite3.Connection, host: str, root: Path,
+                   documents: list[dict]) -> tuple[int, int]:
+    rows = missing_rows(conn)
+    if not rows:
+        return 0, 0
+    wanted = {row["filepath"] for row in rows if row["filepath"]}
+    folders = ensure_folders(conn, host, documents, wanted)
+    uploaded = failed = 0
+    for row in rows:
+        path = root / row["filepath"] / f"{row['filename']}.{row['filesuffix']}"
+        folder = folders.get(row["filepath"]) if row["filepath"] else None
+        if row["filepath"] and not folder:
+            failed += 1
+            continue
+        device_id = rmpp_web_upload(conn, host, path, folder)
+        if device_id is None:
+            failed += 1
+            continue
+        conn.execute(
+            """UPDATE books_local SET onrmpp = 1
+                WHERE filepath = ? AND filename = ? AND filesuffix = ?""",
+            (row["filepath"], row["filename"], row["filesuffix"]),
+        )
+        conn.commit()
+        uploaded += 1
+    return uploaded, failed
+
+
+def print_summary(conn: sqlite3.Connection, extras: int | None,
+                  uploaded: int, failed: int, fetched: int, misses: int) -> None:
+    rows = {row["metric"]: row["value"]
+            for row in conn.execute("SELECT metric, value FROM v_summary")}
+    print()
+    print(f"library: {rows.get('local files', 0)} file(s) — "
+          f"{rows.get('with ISBN', 0)} ISBN, {rows.get('without ISBN', 0)} no ISBN")
+    line = (f"douban: {rows.get('Douban ratings', 0)} rated, "
+            f"{rows.get('Douban unresolved', 0)} unresolved")
+    if fetched or misses:
+        line += f" ({fetched} fetched, {misses} miss)"
+    print(line)
+    if extras is None:
+        print(f"tablet: offline (last known "
+              f"{rows.get('on tablet', 0)}/{rows.get('local files', 0)} present)")
+    else:
+        tablet = (f"tablet: {rows.get('on tablet', 0)}/"
+                  f"{rows.get('local files', 0)} present, {extras} extra")
+        if uploaded:
+            tablet += f", {uploaded} uploaded"
+        if failed:
+            tablet += f", {failed} failed"
+        print(tablet)
+
+
+def run() -> int:
+    config = load_config(None)
+    conn = connect(resolve_db(types.SimpleNamespace(db=None), config))
+    try:
+        root = ensure_root(conn)
+        if not choose_dirs(conn, root):
+            return 0
+        scan_local(conn, root)
+        fetched, misses = fetch_douban(conn)
+        host = get_setting(conn, "device_host") or DEFAULT_HOST
+        documents = rmpp_web_list(conn, host)
+        extras: int | None = None
+        uploaded = failed = 0
+        if documents is not None:
+            extras = compute_onrmpp(conn, documents, excluded_dirs(conn))
+            uploaded, failed = upload_missing(conn, host, root, documents)
+            if uploaded:
+                refreshed = rmpp_web_list(conn, host)
+                if refreshed is not None:
+                    extras = compute_onrmpp(conn, refreshed, excluded_dirs(conn))
+        print_summary(conn, extras, uploaded, failed, fetched, misses)
+        return 0 if failed == 0 else 1
+    finally:
+        conn.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        return run()
+    if argv in (["-h"], ["--help"]):
+        print(USAGE, end="")
+        return 0
+    if argv == ["--version"]:
+        print(f"books {__version__}")
+        return 0
+    if argv == ["--db-path"]:
+        config = load_config(None)
+        print(resolve_db(types.SimpleNamespace(db=None), config))
+        return 0
+    print(f"books: unknown argument(s): {' '.join(argv)}", file=sys.stderr)
+    print("try `books --help`", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

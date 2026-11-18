@@ -1,0 +1,16 @@
+# rmpp_books configuration.
+#
+# The library root lives in the database; the first `books` run prompts for it,
+# or edit the settings table:
+#
+#   sqlite3 "$HOME/Library/Application Support/rmpp_books/books.db" \
+#     "UPDATE settings SET value='/path/to/library' WHERE key='library_root'"
+#
+# $BOOKS_ROOT overrides the stored root for one run.
+#
+# This file only sets the SQLite path (precedence: $BOOKS_DB > this file >
+# built-in default). ~, $HOME and other environment variables are expanded.
+#
+# Default: $XDG_DATA_HOME/rmpp_books/books.db when XDG_DATA_HOME is set,
+# else ~/Library/Application Support/rmpp_books/books.db on macOS.
+# db_path = "/some/where/books.db"
